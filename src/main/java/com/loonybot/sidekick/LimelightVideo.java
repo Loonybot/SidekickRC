@@ -39,8 +39,9 @@ import java.util.concurrent.CountDownLatch;
 //     frame_count × 12 bytes: [4B rel_time_ms][8B file_offset]
 //     file_offset points to the jpeg_size field of the corresponding frame record.
 //
-// All multi-byte integers use Java ByteBuffer default big-endian byte order.
+// All multibyte integers use Java ByteBuffer default big-endian byte order.
 class LimelightVideo {
+    static final String EXTENSION = ".lvc";  // File extension for Limelight video capture file
     static final int PORT = 5800;            // Port for the Limelight's MJPEG stream with visualizations
     static final int LVC_MAGIC = 0x4C564300; // "LVC\0"
     static final int LVC_VERSION = 1;

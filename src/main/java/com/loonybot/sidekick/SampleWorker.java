@@ -245,7 +245,7 @@ class DashboardSampler {
     int lastSnarfleIndex = -1; // pendingTelemetry index of last time we snarfled
     Object lastSnarfleTelemetryPacket; // TelemetryPacket from our last snarfle
 
-    /// A reference to FTC Dashboard's pendingTelemetryList allows us to copy canvases.
+    /// A reference to FTC Dashboard's pendingTelemetry list allows us to copy canvases.
     List<?> getPendingTelemetryList() {
         // Find FTC Dashboard's 'pendingTelemetry' queue so we can monitor Canvas updates:
         List<?> pendingTelemetry = null;
@@ -307,16 +307,15 @@ class DashboardSampler {
                 if (lastSnarfleIndex >= 0) {
                     lastSnarfleTelemetryPacket = pendingTelemetryList.get(lastSnarfleIndex);
                 }
-            }
-            // Now that we no longer hold the lock, record the canvases from the telemetry
-            // packets:
-            for (Object telemetryPacket: telemetryPackets) {
-                try {
-                    Object canvas = telemetryPacketFieldOverlayField.get(telemetryPacket);
-                    if (canvas != null) {
-                        capture.captureInferredDashboardCanvas(canvas);
-                    }
-                } catch (IllegalAccessException ignored) {}
+                // Record the canvases from the telemetry packets:
+                for (Object telemetryPacket : telemetryPackets) {
+                    try {
+                        Object canvas = telemetryPacketFieldOverlayField.get(telemetryPacket);
+                        if (canvas != null) {
+                            capture.captureInferredDashboardCanvas(canvas);
+                        }
+                    } catch (IllegalAccessException ignored) {}
+                }
             }
         }
     }
@@ -333,6 +332,7 @@ class SampleWorker {
     String globalErrorMessage = ""; /// Last result from [RobotLog#getGlobalErrorMsg]
     String globalWarningMessage = ""; /// Last result from [RobotLog#getGlobalWarningMessage]
     boolean first = true; /// True if the first call to [#doWork]
+    boolean checkedTimestamps = false; /// True when capture timestamps have been checked
     DashboardSampler dashboardSampler = new DashboardSampler(); // Sample FTC Dashboard
     PeriodTracker samplerSamplePeriod = new PeriodTracker(100); // Sample samplers every 100ms
     PeriodTracker samplerUpdatePeriod = new PeriodTracker(200); // Update the PC every fifth of a second
@@ -367,6 +367,9 @@ class SampleWorker {
             }
 
             long currentNanoTime = System.nanoTime();
+            if (!checkedTimestamps) {
+                checkedTimestamps = FileWorker.touchEpochFiles();
+            }
             if (samplerSamplePeriod.isDue(currentNanoTime)) {
                 querySamplers();
             }

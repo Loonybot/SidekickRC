@@ -11,16 +11,14 @@ import com.qualcomm.robotcore.eventloop.opmode.OpMode;
 import com.qualcomm.robotcore.eventloop.opmode.OpModeManagerImpl;
 
 import java.io.File;
-import java.io.FilenameFilter;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.RandomAccessFile;
 import java.nio.charset.StandardCharsets;
 import java.util.Arrays;
-import java.util.Comparator;
+import java.util.Calendar;
 import java.util.HashMap;
 import java.util.HashSet;
-import java.util.LinkedList;
 import java.util.List;
 import java.util.Set;
 import java.util.concurrent.TimeUnit;
@@ -101,36 +99,6 @@ class Socket extends NanoWSD.WebSocket {
         return payload.has(key) ? payload.get(key).getAsLong() : defaultValue;
     }
 
-    /// Get a list of Sidekick files, sorted by year.
-    static List<File> getCaptureFiles() {
-        File directory = new File(Sidekick.SUBDIRECTORY);
-        FilenameFilter filter = (dir, name) -> name.endsWith(".sidekick");
-        File[] array = directory.listFiles(filter);
-        if (array == null) {
-            array = new File[0];
-        }
-
-        // Sort the list of files by lastModified():
-        Arrays.sort(array, Comparator.comparingLong(File::lastModified));
-
-        // Convert from an array to a list:
-        List<File> list = new LinkedList<>(Arrays.asList(array)); // Copy the list to modify it
-
-        // Move a capture that starts with "1969" or "1970" from the top of the list to the
-        // bottom, because our save code guarantees that it will be the newest:
-        if (list.size() > 1) { // Loop will crash if the list has either one or zero entries
-            while (true) {
-                String name = list.get(0).getName();
-                if (name.startsWith("1969") || name.startsWith("1970")) {
-                    list.add(list.remove(0));
-                } else {
-                    break; // ====>
-                }
-            }
-        }
-        return list;
-    }
-
     /// Create a response JSON object for a request.
     static JsonObject createResponse(JsonObject request) {
         JsonObject response = new JsonObject();
@@ -199,7 +167,7 @@ class Socket extends NanoWSD.WebSocket {
         }
 
         // Query the file directory to get a sorted list of Sidekick capture files:
-        List<File> files = getCaptureFiles();
+        List<File> files = FileWorker.getCaptureFiles();
 
         // The newest is the last file in the sorted list:
         String newestName = (!files.isEmpty()) ? files.get(files.size() - 1).getName() : "";
@@ -213,9 +181,9 @@ class Socket extends NanoWSD.WebSocket {
         JsonObject response = createResponse(request);
 
         JsonArray fileArray = new JsonArray();
-        for (File file: getCaptureFiles()) {
+        for (File file: FileWorker.getCaptureFiles()) {
             String supplementBaseName = FileWorker.getBaseNameFromCaptureName(file.getName());
-            File limelightFile = new File(Sidekick.SUBDIRECTORY + "/" + supplementBaseName + ".lvc");
+            File limelightFile = new File(Sidekick.SUBDIRECTORY + "/" + supplementBaseName + LimelightVideo.EXTENSION);
             File screenFile = new File(Sidekick.SUBDIRECTORY + "/" + supplementBaseName + ".mp4");
 
             JsonObject entry = new JsonObject();
@@ -251,8 +219,15 @@ class Socket extends NanoWSD.WebSocket {
             return; // ===>
         }
 
+        // Calculate the clock correction if the current time and date pass a sniff test (the year
+        // will be < 1971 on a Control Hub if a Driver Station is not connected):
+        long clockCorrection = 0;
+        if (Calendar.getInstance().get(Calendar.YEAR) > Sidekick.INVALID_YEAR_THRESHOLD) {
+            clockCorrection = System.currentTimeMillis() - pcUnixTime;
+        }
+
         // 1. Build and send the response JSON:
-        response.addProperty("clock_correction", pcUnixTime - System.currentTimeMillis());
+        response.addProperty("clock_correction", clockCorrection);
         sendJson(response);
 
         // 2. Send the header as byte data:
@@ -371,7 +346,7 @@ class Socket extends NanoWSD.WebSocket {
         return true; // Success!
     }
 
-    /// Download supplemental files. This is handled separately from handleDownloadData()
+    /// Download supplemental companion files. This is handled separately from handleDownloadData()
     /// primarily so that we can wait for the supplemental files to be closed.
     void handleDownloadSupplements(JsonObject request) {
         boolean success = true;
@@ -384,7 +359,7 @@ class Socket extends NanoWSD.WebSocket {
         // Derive the original supplement base name from the final capture name:
         String supplementBaseName = FileWorker.getBaseNameFromCaptureName(captureName);
 
-        File limelightFile = new File(Sidekick.SUBDIRECTORY + "/" + supplementBaseName + ".lvc");
+        File limelightFile = new File(Sidekick.SUBDIRECTORY + "/" + supplementBaseName + LimelightVideo.EXTENSION);
         File screenFile = new File(Sidekick.SUBDIRECTORY + "/" + supplementBaseName + ".mp4");
 
         // We have to wait for screen recording but not Limelight recording to be done because

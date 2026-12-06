@@ -376,11 +376,13 @@ class ManifestJson {
     public long endNanoTime; // Nano time when Stop was pressed
     public String opModeName = ""; // "Group: Friendly name"
     public String opModeClass = ""; // "CompetitionTeleOp"
-    public String appBuildTime = ""; // "2026-02-04T19:00:19.296-0800"
+    public String buildTime = Sidekick.instance.appBuildTime; // "2026-02-04T19:00:19.296-0800"
+    public int buildRuns = Sidekick.instance.buildRuns; // Count of op modes run on this build
     public boolean[] gamepadIsPs4 = new boolean[2]; // False if gamepad is Xbox-compatible, true if PS4
     public boolean isExcessive; // True if the accumulated capture size was truncated
     public int fieldCoordinateSpace; /// [FieldCoordinateSpace] preferred field coordinate space
     public String[] limelightPipelines = new String[10]; // Limelight pipeline descriptors
+    public boolean usesPedroPathing = Sidekick.usesClass("com.pedropathing.api.Path");
 }
 
 /// Structure to describe a captured thread.
@@ -825,7 +827,7 @@ class Capture {
     long startUnixTime; // Unix time when Start was pressed, in milliseconds
     long endNanoTime; // Capture end time, in nanoseconds
     String robotName; // E.g., "123-RC"
-    String nameDateAndTime; // Root of the capture file name that includes the robot name, date and time
+    String fileNameBase; // Base of the capture file name, e.g.: "1234-A-RC [2026-11-25 17.37pm] TeleOp"
     Section[] sections; // Data on all capture sections
     int opModeTid; // Linux TID of the OpMode thread; zero if not yet known
     ThreadDescriptor opModeThreadDescriptor; // Descriptor for the OpMode thread; null if not yet seen
@@ -899,12 +901,11 @@ class Capture {
         initUnixTime = initDate.getTime();
         startNanoTime = initNanoTime; /// This will get overwritten if/when [#markStartTime()] gets called
         startUnixTime = initUnixTime;
-        SimpleDateFormat dateFormatter = new SimpleDateFormat("yyyy-MM-dd '['HH.mmaa']'", Locale.US);
 
         InspectionState inspection = new InspectionState();
         inspection.initializeLocal();
         robotName = inspection.deviceName;
-        nameDateAndTime = robotName + " " + dateFormatter.format(initDate).toLowerCase(); // Lower 'AM' to 'am'
+        fileNameBase = FileWorker.createBaseCaptureName(robotName, opMode, initDate);
 
         // Initialize the array of file sections to zero:
         this.sections = new Section[Section.COUNT];
@@ -1181,7 +1182,8 @@ class Capture {
 
     /// Start a Limelight video capture.
     void startLimelightCapture() {
-        limelightCapture = new LimelightVideo(Sidekick.SUBDIRECTORY + "/" + nameDateAndTime + ".lvc", limelightAddress);
+        String filename = Sidekick.SUBDIRECTORY + "/" + fileNameBase + LimelightVideo.EXTENSION;
+        limelightCapture = new LimelightVideo(filename, limelightAddress);
     }
 
     /// Remember the time of the 'Start' button. We get notified by the event loop listener.
@@ -1191,7 +1193,7 @@ class Capture {
         Sidekick.logI(LOGCAT_OP_MODE_START); /// This message syncs [#startNanoTime] with Unix time
 
         // Video recording files have the same root name as the capture; only the extension differs:
-        String videoRootName = Sidekick.SUBDIRECTORY + "/" + nameDateAndTime;
+        String videoRootName = Sidekick.SUBDIRECTORY + "/" + fileNameBase;
 
         // Start Limelight video capture if a Limelight was registered during Init:
         if (limelightAddress != null) {
@@ -2037,11 +2039,9 @@ class Capture {
         manifest.isExcessive = isExcessive;
         manifest.gamepadIsPs4 = gamepadIsPs4;
         manifest.suppressedIssues = sidekick.suppressedIssues.stream().mapToInt(Integer::intValue).toArray();
-        manifest.appBuildTime = sidekick.appBuildTime;
         manifest.isBlocksOpMode = opMode instanceof BlocksOpMode;
         manifest.isLinearOpMode = opMode instanceof LinearOpMode;
         manifest.isCompliantRobotName = isCompliantRobotName();
-        manifest.fieldCoordinateSpace = sidekick.fieldCoordinateSpace.ordinal();
 
         Class<? extends OpMode> klass = opMode.getClass();
         manifest.opModeClass = rootName(klass.getName());
@@ -2122,7 +2122,7 @@ class Capture {
 
         // Initialize the file and allocate a chunk for capturing, write the file header, and
         // initialize the archive section:
-        sidekick.fileWorker.submit(new FileWorker.OpenMessage(nameDateAndTime));
+        sidekick.fileWorker.submit(new FileWorker.OpenMessage(fileNameBase));
         chunk = sidekick.fileWorker.getChunk();
         chunk.put(Header.create(false, startUnixTime, sections));
         sections[Section.ARCHIVE].offset = getOffset();
@@ -2139,7 +2139,7 @@ class Capture {
         }
 
         initializeLynxModuleInfo(); // Lynx Module info used for Bulk Read processing
-        Sidekick.logI(LOGCAT_OP_MODE_INIT); // Mark the start of an opMode
+        Sidekick.logI(LOGCAT_OP_MODE_INIT + ": " + opMode.getClass().getSimpleName());
         // The capture is now fully prepared!
     }
 
@@ -2224,8 +2224,8 @@ class Capture {
             CountDownLatch limelightDoneLatch = limelightCapture != null ? limelightCapture.doneLatch : null;
             sidekick.fileWorker.submit(new FileWorker.WriteMessage(chunk));
             sidekick.fileWorker.submit(new FileWorker.CloseMessage(sections,
-                    opMode.getClass(), majorError, nameDateAndTime, startUnixTime, startNanoTime,
-                    endNanoTime, sidekick.lastRunNumber, limelightDoneLatch, fileDoneLatch));
+                    opMode.getClass(), majorError, fileNameBase, startUnixTime, startNanoTime,
+                    endNanoTime, limelightDoneLatch, fileDoneLatch));
 
             // Disable any further recording on this capture context:
             currentThreadId = 0; /// Set to zero to force [#threadSwitchAndBookkeeping] calls

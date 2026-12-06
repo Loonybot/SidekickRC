@@ -78,18 +78,6 @@ public class Sk {
         }
     }
 
-    /**
-     * Set the default coordinate space to use for the field. This can be overridden in the Sidekick
-     * application field settings. Choose between Pedro Pathing, FTC official or FTC rotated spaces.
-     *
-     * @param space The coordinate space to use.
-     */
-    public static void setFieldCoordinateSpace(FieldCoordinateSpace space) {
-        if (Sidekick.isEnabled) {
-            Sidekick.instance.setFieldCoordinateSpace(space);
-        }
-    }
-
     ////////////////////////////////////////////////////////////////////////////////////////////////
     /// The following can be called from @OnCreate or an opMode.
 

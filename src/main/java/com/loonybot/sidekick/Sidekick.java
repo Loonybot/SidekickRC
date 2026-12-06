@@ -43,10 +43,12 @@ import java.io.IOException;
 import java.lang.reflect.Constructor;
 import java.lang.reflect.Field;
 import java.lang.reflect.InvocationTargetException;
+import java.util.Calendar;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.IllegalFormatException;
 import java.util.LinkedList;
+import java.util.Locale;
 import java.util.Objects;
 import java.util.Properties;
 import java.util.Set;
@@ -101,10 +103,7 @@ public class Sidekick implements OpModeManagerNotifier.Notifications {
     // Run status:
     static ApiRequestedState apiRequestedState = ApiRequestedState.NOT_CALLED; // Was Sk.enable()/disable() called?
     static boolean isInitialized = false; // True if Sidekick has been initialized
-    static boolean isEnabled = true; // True if Sidekick has been enabled by the user
-    static boolean nextBootEnabled = true; // True if Sidekick will be enabled on the next boot
     static CountDownLatch primingDoneSignal = new CountDownLatch(1); // Signals when the FileWorker primes are done
-    int lastRunNumber; // Number of opModes run with the current build of the app
 
     // True constants:
     final static int WEB_SOCKET_PORT = 9090; // Port for the Sidekick web listener
@@ -117,6 +116,7 @@ public class Sidekick implements OpModeManagerNotifier.Notifications {
     final static boolean isPC = !"The Android Project".equals(System.getProperty("java.vm.name"))
             && !Objects.requireNonNull(System.getProperty("java.runtime.name")).contains("Android");
     final static String FLOODGATE_SENSOR = "floodgateSensor"; // Name of goBilda sensor to measure current draw of entire robot
+    static final int INVALID_YEAR_THRESHOLD = 2000; // Cutoff year for deeming the year to be invalid
 
     // Effective constants:
     final static Sidekick instance = new Sidekick(); // Singleton
@@ -124,7 +124,15 @@ public class Sidekick implements OpModeManagerNotifier.Notifications {
     final static Objenesis objenesis = new ObjenesisStd(); // ByteBuddy requirement
     final static Object sidekickLock = new Object(); // Master thread lock for Sidekick
 
-    // State:
+    // Persisted state:
+    static boolean isEnabled = true; // True if Sidekick has been enabled by the user
+    static boolean nextBootEnabled = true; // True if Sidekick will be enabled on the next boot
+    String appBuildTime = ""; // Build time of the currently running app (persisted via properties)
+    int buildRuns; // Number of opModes run with the current build of the app
+    int matchesToday = 0; // Number of matches played today (persisted via properties)
+    int epochCaptureCount = 0; // Number of captures done with an epoch timestamp
+
+    // Run-time state:
     FtcEventLoop eventLoop; // For creating our own HardwareMap and controlling opModes
     SampleWorker sampleWorker; // Periodic thread for periodic work
     GamepadWorker gamepadWorker; // Period thread for recording gamepad input
@@ -133,7 +141,6 @@ public class Sidekick implements OpModeManagerNotifier.Notifications {
     boolean isDefaultOpMode; // True if the default opMode is active
     BiFunction<Integer, Object, Object> emulatorCallback; // Emulator enlightenment callback, if any
     ProxyBuilder proxyBuilder; // Byte Buddy proxy builder
-    String appBuildTime = ""; // Build time of the currently running app
     String lastLogcatTime; // Time that the last logcat was saved (null if none saved yet)
     HashMap<Class<?>, SerializerInfo<?>> serializersMap = new HashMap<>(); // Map of serializers for custom types
     LinkedList<SerializerInfo<?>> serializersList = new LinkedList<>(); // List of all serializers
@@ -142,8 +149,6 @@ public class Sidekick implements OpModeManagerNotifier.Notifications {
     HashMap<Thread, ThreadRegister> threadRegistry = new HashMap<>(); // Registered threads
     String captureName = ""; // Name specified by the user for the current capture; includes ".sidekick"
     int retentionDays = 7; // Default retention period, in days
-    FieldCoordinateSpace fieldCoordinateSpace = usesClass("com.pedropathing.api.Path")
-        ? FieldCoordinateSpace.PEDRO_PATHING : FieldCoordinateSpace.FTC_ROTATED; // Default field coordinate space
     String[] userSetSamplers = null; // If non-null, the user has specified a set of sampler IDs to query
 
     final private NanoWSD server = new NanoWSD(WEB_SOCKET_PORT) {
@@ -167,7 +172,7 @@ public class Sidekick implements OpModeManagerNotifier.Notifications {
     }
 
     /// Return true if the fully specified class name is present.
-    boolean usesClass(@SuppressWarnings("SameParameterValue") String className) {
+    static boolean usesClass(@SuppressWarnings("SameParameterValue") String className) {
         try {
             Class.forName(className);
             return true;
@@ -282,12 +287,6 @@ public class Sidekick implements OpModeManagerNotifier.Notifications {
         }
     }
 
-    void setFieldCoordinateSpace(FieldCoordinateSpace space) {
-        synchronized(sidekickLock) {
-            fieldCoordinateSpace = space;
-        }
-    }
-
     /// API for the user to register issue codes that they'd like to suppress.
     void suppressIssues(int... issueCodes) {
         synchronized(sidekickLock) {
@@ -333,12 +332,24 @@ public class Sidekick implements OpModeManagerNotifier.Notifications {
         captureName = name;
     }
 
-    /// Update the persisted property state.
-    void updateProperties() {
+    /// Get today's calendar date as a string in "MM-dd" format.
+    static String dateToday() {
+        Calendar calendar = Calendar.getInstance();
+        int month = calendar.get(Calendar.MONTH) + 1; // Calendar.MONTH is zero-based
+        int day = calendar.get(Calendar.DAY_OF_MONTH);
+        return String.format(Locale.US, "%02d-%02d", month, day);
+    }
+
+    /// Save persisted property state.
+    void saveProperties() {
+        assert(Thread.holdsLock(sidekickLock));
         Properties props = new Properties();
         props.setProperty("nextBootEnabled", String.valueOf(nextBootEnabled));
-        props.setProperty("runNumber", String.valueOf(lastRunNumber));
-        props.setProperty("lastAppBuildTime", appBuildTime);
+        props.setProperty("appBuildTime", appBuildTime);
+        props.setProperty("buildRuns", String.valueOf(buildRuns));
+        props.setProperty("matchesToday", String.valueOf(matchesToday));
+        props.setProperty("dateToday", dateToday());
+        props.setProperty("epochCaptureCount", String.valueOf(epochCaptureCount));
 
         try (FileOutputStream out = new FileOutputStream(SUBDIRECTORY + "/sidekick.properties")) {
             props.store(out, "Sidekick State");
@@ -347,21 +358,65 @@ public class Sidekick implements OpModeManagerNotifier.Notifications {
         }
     }
 
+    /// Load persisted property state.
+    void loadProperties() {
+        assert(Thread.holdsLock(sidekickLock));
+        // Load all our persisted state from the last boot (if it exists):
+        String lastAppBuildTime = "";
+        Properties props = new Properties();
+        try (FileInputStream in = new FileInputStream(SUBDIRECTORY + "/sidekick.properties")) {
+            props.load(in);
+            nextBootEnabled = Boolean.parseBoolean(props.getProperty("nextBootEnabled", "true"));
+            isEnabled = nextBootEnabled;
+            buildRuns = Integer.parseInt(props.getProperty("buildRuns", "0"));
+            matchesToday = Integer.parseInt(props.getProperty("matchesToday", "0"));
+            epochCaptureCount = Integer.parseInt(props.getProperty("epochCaptureCount", "0"));
+            lastAppBuildTime = props.getProperty("appBuildTime", "");
+        } catch (IOException ignored) {}
+
+        // Determine the build time from the app's BuildConfig file:
+        //    public static final boolean DEBUG = Boolean.parseBoolean("true")
+        //    public static final String LIBRARY_PACKAGE_NAME = "com.qualcomm.ftcrobotcontroller"
+        //    public static final String BUILD_TYPE = "debug"
+        //    public static final String APP_BUILD_TIME = "2026-02-04T19:00:19.296-0800"
+        //
+        // If the app's build time has changed, reset the run number:
+        appBuildTime = getStaticField("com.qualcomm.ftcrobotcontroller.BuildConfig",
+                "APP_BUILD_TIME", String.class, "");
+        if (!lastAppBuildTime.equals(appBuildTime)) {
+            buildRuns = 0;
+        }
+
+        // If today is no longer today, restart the match count:
+        if (!dateToday().equals(props.getProperty("dateToday", ""))) {
+            matchesToday = 0;
+        }
+    }
+
+    /// Increment the number of matches played today.
+    int incrementMatchCount() {
+        synchronized(sidekickLock) {
+            matchesToday++;
+            saveProperties();
+            return matchesToday;
+        }
+    }
+
+    /// Increment the number of captures done with an epoch timestamp.
+    int incrementEpochCaptureCount() {
+        synchronized(sidekickLock) {
+            epochCaptureCount++;
+            saveProperties();
+            return epochCaptureCount;
+        }
+    }
+
     /// Register a listener so that we can hook opMode notifications. This is the second method
     /// the system calls, after onCreate.
     @OnCreate public static void onCreate(Context context) {
         logI(">>> onCreate #1");
         synchronized(sidekickLock) {
-            // Load all our persisted state from the last boot (if it exists):
-            String lastAppBuildTime = "";
-            Properties props = new Properties();
-            try (FileInputStream in = new FileInputStream(SUBDIRECTORY + "/sidekick.properties")) {
-                props.load(in);
-                nextBootEnabled = Boolean.parseBoolean(props.getProperty("nextBootEnabled", "true"));
-                isEnabled = nextBootEnabled;
-                instance.lastRunNumber = Integer.parseInt(props.getProperty("runNumber", "0"));
-                lastAppBuildTime = props.getProperty("lastAppBuildTime", "");
-            } catch (IOException ignored) {}
+            instance.loadProperties();
 
             // If Sk.enable()/disable() has been called, that overrides our saved enable setting:
             if (apiRequestedState != ApiRequestedState.NOT_CALLED) {
@@ -369,7 +424,7 @@ public class Sidekick implements OpModeManagerNotifier.Notifications {
                 // Save the API preference for the next boot, too:
                 if (isEnabled != nextBootEnabled) {
                     nextBootEnabled = isEnabled;
-                    instance.updateProperties();
+                    instance.saveProperties();
                 }
             }
 
@@ -379,19 +434,6 @@ public class Sidekick implements OpModeManagerNotifier.Notifications {
 
             // On every boot, ensure that the Sidekick subdirectory exists and is clean:
             FileWorker.cleanupCaptureSubdirectory();
-
-            // Determine the build time from the app's BuildConfig file:
-            //    public static final boolean DEBUG = Boolean.parseBoolean("true")
-            //    public static final String LIBRARY_PACKAGE_NAME = "com.qualcomm.ftcrobotcontroller"
-            //    public static final String BUILD_TYPE = "debug"
-            //    public static final String APP_BUILD_TIME = "2026-02-04T19:00:19.296-0800"
-            //
-            // If the app's build time has changed, reset the run number:
-            instance.appBuildTime = getStaticField("com.qualcomm.ftcrobotcontroller.BuildConfig",
-                    "APP_BUILD_TIME", String.class, "");
-            if (!lastAppBuildTime.equals(instance.appBuildTime)) {
-                instance.lastRunNumber = 0;
-            }
 
             try {
                 instance.server.start();
@@ -464,7 +506,7 @@ public class Sidekick implements OpModeManagerNotifier.Notifications {
                         if (!isStopRequested()) {
                             // The user pressed start, so toggle the state:
                             nextBootEnabled = !nextBootEnabled;
-                            instance.updateProperties();
+                            instance.saveProperties();
 
                             telemetry.addLine("Sidekick will be " + toggleState + " on the next boot.");
                             telemetry.update();
@@ -491,7 +533,7 @@ public class Sidekick implements OpModeManagerNotifier.Notifications {
         registerSerializer(
                 // Record canonically in inches and radians; app will convert to preferred units:
                 new Pose2D(DistanceUnit.INCH, 0, 0, AngleUnit.RADIANS, 0),
-                "x=in, y=in, heading=deg",
+                "x=in, y=in, heading=rad",
                 x -> new Double[] {
                         x.getX(DistanceUnit.INCH),
                         x.getY(DistanceUnit.INCH),
@@ -509,7 +551,7 @@ public class Sidekick implements OpModeManagerNotifier.Notifications {
         registerSerializer(
                 // Record canonically in degrees and radians; app will convert to preferred units:
                 new YawPitchRollAngles(AngleUnit.RADIANS, 0, 0, 0, 0),
-                "yaw=deg, pitch=deg, roll=deg",
+                "yaw=rad, pitch=rad, roll=rad",
                 x -> new Double[] {
                         x.getYaw(AngleUnit.RADIANS),
                         x.getPitch(AngleUnit.RADIANS),
@@ -518,10 +560,14 @@ public class Sidekick implements OpModeManagerNotifier.Notifications {
         registerSerializer(
                 new Pose3D(new Position(DistanceUnit.INCH, 0, 0, 0, 0),
                            new YawPitchRollAngles(AngleUnit.RADIANS, 0, 0, 0, 0)),
-                "position=, orientation=",
+                "x=in, y=in, z=in, yaw=rad, pitch=rad, roll=rad",
                 x -> new Object[] {
-                        x.getPosition(),
-                        x.getOrientation()
+                        DistanceUnit.INCH.fromUnit(x.getPosition().unit, x.getPosition().x),
+                        DistanceUnit.INCH.fromUnit(x.getPosition().unit, x.getPosition().y),
+                        DistanceUnit.INCH.fromUnit(x.getPosition().unit, x.getPosition().z),
+                        x.getOrientation().getYaw(AngleUnit.RADIANS),
+                        x.getOrientation().getPitch(AngleUnit.RADIANS),
+                        x.getOrientation().getRoll(AngleUnit.RADIANS)
                 });
         registerSerializer(
                 Quaternion.identityQuaternion(),
@@ -700,8 +746,8 @@ public class Sidekick implements OpModeManagerNotifier.Notifications {
             isDefaultOpMode = (opMode instanceof OpModeManagerImpl.DefaultOpMode);
             if (!isDefaultOpMode) {
                 // Increment the run number and save the updated properties:
-                lastRunNumber++;
-                updateProperties();
+                buildRuns++;
+                saveProperties();
 
                 // Now do some deferred one-time initialization when starting the first opMode:
                 if (!oneTimeOpModeInitializationDone) {

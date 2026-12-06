@@ -12,6 +12,8 @@ import android.os.StatFs;
 import android.system.ErrnoException;
 import android.system.Os;
 
+import androidx.annotation.NonNull;
+
 import com.qualcomm.hardware.lynx.LynxModule;
 import com.qualcomm.robotcore.eventloop.opmode.OpMode;
 import com.qualcomm.robotcore.eventloop.opmode.TeleOp;
@@ -23,11 +25,16 @@ import java.io.FileInputStream;
 import java.io.FileOutputStream;
 import java.io.FilenameFilter;
 import java.io.IOException;
+import java.io.RandomAccessFile;
 import java.nio.ByteBuffer;
 import java.nio.channels.FileChannel;
+import java.text.SimpleDateFormat;
 import java.util.Arrays;
 import java.util.Calendar;
 import java.util.Comparator;
+import java.util.Date;
+import java.util.LinkedList;
+import java.util.List;
 import java.util.Locale;
 import java.util.Objects;
 import java.util.concurrent.ConcurrentLinkedQueue;
@@ -50,9 +57,9 @@ class FileWorker {
     /// Message to open the capture file. It will use a temporary name that incorporates the current
     /// date and time.
     static class OpenMessage extends Message {
-        public final String dateAndTime;
-        public OpenMessage(String dateAndTime) {
-            this.dateAndTime = dateAndTime;
+        public final String fileNameBase;
+        public OpenMessage(String fileNameBase) {
+            this.fileNameBase = fileNameBase;
         }
     }
 
@@ -69,32 +76,29 @@ class FileWorker {
         Section[] sections;
         Class<? extends OpMode> opModeClass;
         boolean majorError;
-        String nameDateAndTime;
+        String fileNameBase;
         long startUnixTime;
         long startNanoTime;
         long endNanoTime;
-        int lastRunNumber;
         CountDownLatch limelightDoneLatch;
         CountDownLatch fileDoneLatch;
         public CloseMessage(Section[] sections, Class<? extends OpMode> opModeClass, boolean majorError,
-                            String nameDateAndTime, long startUnixTime, long startNanoTime,
-                            long endNanoTime, int lastRunNumber, CountDownLatch limelightDoneLatch,
+                            String fileNameBase, long startUnixTime, long startNanoTime,
+                            long endNanoTime, CountDownLatch limelightDoneLatch,
                             CountDownLatch fileDoneLatch) {
             this.sections = sections;
             this.opModeClass = opModeClass;
             this.majorError = majorError;
-            this.nameDateAndTime = nameDateAndTime;
+            this.fileNameBase = fileNameBase;
             this.startUnixTime = startUnixTime;
             this.startNanoTime = startNanoTime;
             this.endNanoTime = endNanoTime;
-            this.lastRunNumber = lastRunNumber;
             this.limelightDoneLatch = limelightDoneLatch;
             this.fileDoneLatch = fileDoneLatch;
         }
     }
 
-    static final double MIN_MATCH_TELOP_DURATION = 115; // Min run seconds to be considered a match TeleOp
-    static final double MATCH_TIME_EPSILON = 2; // Fudge for considering interval between OpModes, seconds
+    static final double MATCH_TIME_EPSILON = 2.5; // Fudge for considering interval between op modes, seconds
     static final int CHUNK_SIZE = 64*1024; // Size of our working ByteBuffers, in bytes
     static final int PRE_ALLOCATED_CHUNK_COUNT = 4; // Number of pre-allocated chunk ByteBuffers
     static final int MAX_CAPTURE_SIZE = 100*1024*1024; // Stop capturing at 100 MB
@@ -115,6 +119,7 @@ class FileWorker {
     FileChannel channel; // Output channel (note that AsynchronousFileChannel is not a win)
     File file; // Output file
     volatile boolean running = true; // True if the worker thread is running
+    int captureCount; // Count of completed captures since boot
     String previousFilename = ""; // File name of the preceding capture, if any
     double previousStartSeconds; // Previous start time, in seconds
     boolean previousWasAuto; // True if previous capture (if any) was an Auto
@@ -150,7 +155,7 @@ class FileWorker {
     private void process(Message message) {
         try {
             if (message instanceof OpenMessage) {
-                open(((OpenMessage) message).dateAndTime);
+                open(((OpenMessage) message).fileNameBase);
             } else if (message instanceof WriteMessage) {
                 write(((WriteMessage) message).buffer);
             } else if (message instanceof CloseMessage) {
@@ -163,13 +168,13 @@ class FileWorker {
     }
 
     /// Open the capture file.
-    private void open(String dateAndTime) throws IOException {
+    private void open(String fileNameBase) throws IOException {
         // Close any existing stream and reset the error flag:
         closeStream();
 
         // Give the capture a temporary name until the capture is complete, of the form of
-        // "2024-11-25 [17.37pm] Sidekick.temporary":
-        String path = SUBDIRECTORY + "/" + dateAndTime + WORKING_EXTENSION;
+        //     "1234-A-RC [2026-11-25 17.37pm] TeleOp.temporary":
+        String path = SUBDIRECTORY + "/" + fileNameBase + WORKING_EXTENSION;
         file = new File(path);
         stream = new FileOutputStream(file);
         channel = stream.getChannel();
@@ -226,42 +231,32 @@ class FileWorker {
         File captureFile = file; /// Grab a reference before [#closeStream()] nulls it
         closeStream();
 
-        // Apply a heuristic to determine if this is the end of a match. The first test is whether
-        // this is a TeleOp, and it lasted more than two minutes, and the previous capture was an
-        // Autonomous:
+        // Apply a heuristic to determine if this is a match TeleOp. We key off two clues:
+        // 1) TeleOp always officially starts 38 seconds after the Autonomous, 2) the robot
+        // is always off before the Autonomous is run for the first time. We could also
+        // check if the TeleOp was about 120 seconds in length, but that would rule out
+        // crashes during match TeleOps, so we tolerate some false positives. Sorry we don't
+        // detect a match if the team doesn't run an autonomous at all - checking only for
+        // TeleOp length would definitely generate too many false positives during practices,
+        // considering that we cap capture lengths to 121 seconds.
         boolean isTeleOp = message.opModeClass.isAnnotationPresent(TeleOp.class);
-        boolean isMatchTeleOp = false;
-        if ((isTeleOp) && (previousWasAuto) && (runSeconds > MIN_MATCH_TELOP_DURATION)) {
-            // For the next test, decide if the TeleOp started about 38 seconds after the
-            // Autonomous:
-            double intervalBetweenStarts = startSeconds - previousStartSeconds;
-            if ((intervalBetweenStarts >= 38 - MATCH_TIME_EPSILON) &&
-                    (intervalBetweenStarts <= 38 + MATCH_TIME_EPSILON)) {
+        String matchNameSuffix = "";
+        if ((isTeleOp) && (captureCount == 1) && (previousWasAuto)) {
+            double secondsBetweenStarts = startSeconds - previousStartSeconds;
+            if (Math.abs(secondsBetweenStarts - 38) < MATCH_TIME_EPSILON) {
                 // Yes, this capture is for a match TeleOp and the preceding capture was
                 // for a match Autonomous:
-                isMatchTeleOp = true;
+                int matchNumber = Sidekick.instance.incrementMatchCount();
+                matchNameSuffix = String.format(Locale.US, " • Match #%d", matchNumber);
 
-                // Rename the preceding capture to add "Match":
-                if (!previousFilename.contains("(Match)")) {
-                    File previousFile = new File(SUBDIRECTORY, previousFilename);
-                    String newName = previousFilename.replace(".sidekick", " (Match).sidekick");
-                    if (!previousFile.renameTo(new File(SUBDIRECTORY, newName))) {
-                        Sidekick.logE("Couldn't rename previous capture");
-                    }
+                // Rename the preceding autonomous capture to add "Match":
+                File previousFile = new File(SUBDIRECTORY, previousFilename);
+                String newName = previousFilename.replace(".sidekick", matchNameSuffix + ".sidekick");
+                if (!previousFile.renameTo(new File(SUBDIRECTORY, newName))) {
+                    Sidekick.logE("Couldn't rename preceding auto");
                 }
             }
         }
-
-        String descriptor = message.opModeClass.getSimpleName();
-        if (isMatchTeleOp)
-            descriptor += " (Match)";
-
-        // Create the final filename in the form "123-RC 2024-11-25 [17.37pm] #1 [176s] TeleOp.sidekick":
-        String fileName = String.format(Locale.US, "%s #%d [%.0fs] %s.sidekick",
-            message.nameDateAndTime, message.lastRunNumber, runSeconds, descriptor);
-
-        // Before potentially creating a new epoch capture, delete all old ones:
-        deleteEpochCaptures();
 
         // Once the capture file is renamed in the step below, the capture will be immediately
         // available for download by the Sidekick app, including all companion files (namely
@@ -274,6 +269,8 @@ class FileWorker {
                 Thread.currentThread().interrupt();
             }
         }
+
+        String fileName = createFinalCaptureName(message.fileNameBase, runSeconds, matchNameSuffix);
 
         // Override the file name with the user's preferred name, if any. NOTE: Companion
         // files are not renamed, so data may be lost. For test purposes only.
@@ -293,6 +290,7 @@ class FileWorker {
         // Signal that the file is completely written:
         message.fileDoneLatch.countDown();
 
+        captureCount++;
         if (!fileError) {
             // We successfully saved the capture!
             previousWasAuto = !isTeleOp;
@@ -313,12 +311,45 @@ class FileWorker {
     ///---------------------------------------------------------------------------------------------
     /// Static helpers.
 
-    /// Get the date and time from the final capture name. Converts
-    /// "1234-A-RC 2024-11-25 [17.37pm] #1 [176s] TeleOp.sidekick" to "1234-A-RC 2024-11-25 [17.37pm]".
-    /// For "Incomplete" captures with no hash, it returns the complete name.
+    /// Create the capture's base file name in the form: "1234-A-RC [2026-11-25 17.37pm] TeleOp"
+    static String createBaseCaptureName(@NonNull String robotName, @NonNull OpMode opMode, @NonNull Date date) {
+        //noinspection deprecation
+        if (date.getYear() + 1900 < Sidekick.INVALID_YEAR_THRESHOLD) {
+            // We don't know the current time and date (as can happen when the Control Hub isn't
+            // connected to a Driver Station). To at least allow the order of the captures to
+            // be inferred, increment the day by one on every occurrence. The year will be 1970.
+            int epochCaptureCount = Sidekick.instance.incrementEpochCaptureCount();
+            Calendar calendar = Calendar.getInstance();
+            calendar.set(Calendar.YEAR, 1970); // Epoch year
+            calendar.set(Calendar.MONTH, Calendar.JANUARY);
+            calendar.set(Calendar.DAY_OF_MONTH, 1);
+            calendar.add(Calendar.DAY_OF_YEAR, epochCaptureCount);
+            date = calendar.getTime();
+        }
+        SimpleDateFormat dateFormatter = new SimpleDateFormat("yyyy-MM-dd HH.mmaa", Locale.US);
+        return String.format(Locale.US, "%s [%s] %s",
+                robotName, dateFormatter.format(date).toLowerCase(), opMode.getClass().getSimpleName());
+    }
+
+    /// Create the final filename in the form:
+    ///     "1234-A-RC [2026-11-25 17.37pm] TeleOp [176s] Match #1.sidekick":
+    static String createFinalCaptureName(String baseName, double runSeconds, String matchNameSuffix) {
+        return String.format(Locale.US, "%s [%.0fs]%s.sidekick", baseName, runSeconds, matchNameSuffix);
+    }
+
+    /// Get the base name from the final capture name. Converts
+    ///     "1234-A-RC [2026-11-25 17.37pm] TeleOp [176s] Match #1.sidekick"
+    /// to
+    ///     "1234-A-RC [2026-11-25 17.37pm] TeleOp".
+    /// For "Incomplete" captures with no duration, it returns the name unchanged.
     static String getBaseNameFromCaptureName(String captureName) {
-        int hashIndex = captureName.indexOf(" #");
-        return (hashIndex != -1) ? captureName.substring(0, captureName.indexOf(" #")) : captureName;
+        // If there's only one bracket, it means there's no duration, so we return the complete name.
+        int firstBracketIndex = captureName.indexOf(" [");
+        int lastBracketIndex = captureName.lastIndexOf(" [");
+        if (firstBracketIndex == lastBracketIndex) {
+            return captureName; // If no brackets or only one, return the complete name
+        }
+        return captureName.substring(0, lastBracketIndex);
     }
 
     /// Delete the oldest captures (.sidekick and companion files) until there's sufficient space
@@ -338,13 +369,7 @@ class FileWorker {
             // We only perform retention-based deletion if the current year is reasonable. The
             // year will be 1969 or 1970 if the robot hasn't received the current date and time 
             // from the Driver Station yet.
-            if (Calendar.getInstance().get(Calendar.YEAR) > 2000) {
-                // Delete any files older than the specified number of retention days. Note that this
-                // will delete all files that start with '1969-' which can be created when op modes
-                // are launched without a connected Driver Station to supply the robot with the current
-                // date and time. (This can happen with FTC Dashboard and probably also Panels.)
-                // Multiple files with '1969-' mess up our logic for downloading the newest capture
-                // anyway.
+            if (Calendar.getInstance().get(Calendar.YEAR) > Sidekick.INVALID_YEAR_THRESHOLD) {
                 int retentionDays = Sidekick.instance.retentionDays;
                 long cutoffMillis = System.currentTimeMillis() - retentionDays * 24L * 60L * 60L * 1000L;
                 for (File f : sidekickFiles) {
@@ -356,7 +381,8 @@ class FileWorker {
                 }
             }
 
-            // Now if that wasn't enough, delete the oldest files until there's sufficient space:
+            // Now if that wasn't enough, delete the oldest files in the Sidekick directory until
+            // there's sufficient space:
             for (File f: sidekickFiles) {
                 if (stat.getAvailableBytes() >= MIN_STORAGE_MBS*1024*1024)
                     break; // ====>
@@ -366,41 +392,86 @@ class FileWorker {
         }
     }
 
-    /// Delete a Sidekick capture file and all its companion files.
-    static void deleteSidekickFileAndCompanions(File sidekickFile) {
-        if (sidekickFile != null && sidekickFile.exists()) {
-            String baseName = FileWorker.getBaseNameFromCaptureName(sidekickFile.getName());
-            File sidekickDirectory = new File(Sidekick.SUBDIRECTORY);
-            File[] companionFiles = sidekickDirectory.listFiles((d, name) ->
-                    name.startsWith(baseName)
-            );
-            if (companionFiles != null) {
-                for (File f : companionFiles) {
-                    Sidekick.logI("Deleting " + f.getName());
-                    f.delete();
-                }
-            }
+    /// Touch a file to update its modified time.
+    static void touchFile(File file) {
+        // Update the file's last modified time manually because calling
+        // file.setLastModified() doesn't work on the SD card file system.
+        try {
+            RandomAccessFile raf = new RandomAccessFile(file, "rw");
+            raf.setLength(raf.length());
+            raf.close();
+        } catch (IOException ignored) {
+            Sidekick.logE("Couldn't touch file %s", file.getName());
         }
     }
 
-    /// Delete all captures dated 1969 or 1970. It's impossible to determine the true age of
-    /// captures that are dated 1969 or 1970 as those are made when the Control Hub doesn't
-    /// have a Driver Hub connection and an opMode is run by means such as FTC Dashboard. The
-    /// Control Hub doesn't know the current time and date and so uses the start of the Unix
-    /// epoch in these cases, hence the 1969 and 1970. We employ a simple policy to avoid the
-    /// many ambiguities and complications that result: any existing capture dated 1969 or 1970
-    /// is deleted from the Control Hub as soon as a new capture is made. You're free to download
-    /// and save every capture on your PC, though, of course.
-    static void deleteEpochCaptures() {
+    /// Files that are created without a Driver Station connection have an 'epoch'
+    /// timestamp of 1969 or 1970. That doesn't work well with our logic for deleting old
+    /// captures. As such, we update any such files to have a current timestamp once we
+    /// get notified of the current time and date.
+    static boolean touchEpochFiles() {
+        int currentYear = Calendar.getInstance().get(Calendar.YEAR);
+        if (currentYear < Sidekick.INVALID_YEAR_THRESHOLD) {
+            // The Driver Station hasn't told us the current date and time yet:
+            return false;
+        }
+
+        // Loop through every file in the Sidekick subdirectory and if its modified year is
+        // before INVALID_YEAR_THRESHOLD, touch the file to update its modified time.
         File directory = new File(Sidekick.SUBDIRECTORY);
-        FilenameFilter filter = (dir, name) -> name.endsWith(".sidekick") &&
-                (name.startsWith("1969-") || name.startsWith("1970-"));
-        File[] files = directory.listFiles(filter);
+        File[] files = directory.listFiles();
         if (files != null) {
-            for (File file: files) {
-                deleteSidekickFileAndCompanions(file);
+            // Sort the files by name so that they're touched in order.
+            Arrays.sort(files, Comparator.comparing(File::getName));
+            for (File file : files) {
+                Calendar cal = Calendar.getInstance();
+                cal.setTimeInMillis(file.lastModified());
+                int fileYear = cal.get(Calendar.YEAR);
+                if (fileYear < Sidekick.INVALID_YEAR_THRESHOLD) {
+                    Sidekick.logI("Touching %s", file.getName());
+                    touchFile(file);
+                }
             }
         }
+        return true;
+    }
+
+    /// Get a list of Sidekick files, sorted by last modified time, where the newest is last.
+    /// Handles captures created when the robot hadn't received the current date and time from
+    /// the Driver Station, and they haven't subsequently been updated by [#touchEpochFiles()].
+    static List<File> getCaptureFiles() {
+        File directory = new File(Sidekick.SUBDIRECTORY);
+        FilenameFilter filter = (dir, name) -> name.endsWith(".sidekick");
+        File[] array = directory.listFiles(filter);
+        if (array == null) {
+            array = new File[0];
+        }
+
+        // Separate into two lists based on whether the file's year is before INVALID_YEAR_THRESHOLD.
+        List<File> invalidYears = new LinkedList<>();
+        List<File> validYears = new LinkedList<>();
+        for (File file : array) {
+            Calendar cal = Calendar.getInstance();
+            cal.setTimeInMillis(file.lastModified());
+            int fileYear = cal.get(Calendar.YEAR);
+            if (fileYear < Sidekick.INVALID_YEAR_THRESHOLD) {
+                invalidYears.add(file);
+            } else {
+                validYears.add(file);
+            }
+        }
+
+        // Sort the files with valid timestamps by lastModified():
+        validYears.sort(Comparator.comparingLong(File::lastModified));
+
+        // Sort the files with invalid timestamps by name:
+        invalidYears.sort(Comparator.comparing(File::getName));
+
+        // Combine the files, with the invalid years last because they're the newest:
+        List<File> combined = new LinkedList<>();
+        combined.addAll(validYears);
+        combined.addAll(invalidYears);
+        return combined;
     }
 
     /// Flush before closing to guard against data loss when the robot is turned off. This
@@ -491,8 +562,8 @@ class FileWorker {
         return bytesQueued > MAX_CAPTURE_SIZE;
     }
 
-    /// Copy the most recent Logcat data to a temporary file. This will be up to 8 MB in size
-    /// because the FTC code rotates the log every 4 MB and we save the currently active log file
+    /// Copy the most recent Logcat data files to a temporary file. This will be up to 8 MB in size
+    /// because the FTC code rotates the log every 4 MB, and we save the currently active log file
     /// as well as the previous one.
     static boolean snapshotSystemLogcat(File outputTemp) {
         File active = new File(SD_CARD_PATH + "/robotControllerLog.txt");
@@ -530,6 +601,8 @@ class FileWorker {
     /// different implementation than [Capture#serializeLogcat] because we can't query the log
     /// about the previous boot - we have to copy from the system log files instead.
     static void saveOnlySystemLogcat(String captureFileName) {
+        Sidekick.logI("Saving system Logcat as '%s' after unexpected shutdown", captureFileName);
+
         Section[] sections = new Section[Section.COUNT];
         for (int i = 0; i < Section.COUNT; i++) {
             sections[i] = new Section(0, 0);
@@ -537,7 +610,7 @@ class FileWorker {
 
         File temporaryLogcatFile = new File(Sidekick.TEMP_LOGCAT_FILE);
         if (!snapshotSystemLogcat(temporaryLogcatFile)) {
-            Sidekick.logE("Couldn't save Logcat");
+            Sidekick.logE("Couldn't save Logcat #1");
             return; // ====>
         }
 
@@ -567,10 +640,14 @@ class FileWorker {
                 FileWorker.syncBeforeClose(outStream); // Flush to storage part 1
             }
             FileWorker.syncAfterClose(captureFile); // Flush to storage part 2
-        } catch (IOException ignored) {
-            Sidekick.logE("Couldn't save Logcat #2");
+        } catch (IOException exception) {
+            Sidekick.logE("Couldn't save Logcat #2: %s", exception.getMessage());
         }
         temporaryLogcatFile.delete();
+
+        // Just in case touchEpochFiles() got called while we were saving the Logcat,
+        // touch the capture file to update its modified time.
+        touchFile(captureFile);
     }
 
     /// This function is called at boot time to clean up any leftover files from a capture
@@ -605,13 +682,15 @@ class FileWorker {
             // If we found an unfinished capture file, then create a new complete capture file that
             // contains only a LOGCAT section, and within that only a LOGCAT subsection:
             if ((newestIncompleteFile != null) && (newestIncompleteFile.exists()) && (newestIncompleteFile.isFile())) {
-                // Before creating a new capture, delete any old epoch ones:
-                deleteEpochCaptures();
-
                 // For the capture file, use the same name as 'logcatFile' but with the extension
-                // " Incomplete.sidekick" as the end instead of ".temporary":
+                // " • Incomplete.sidekick" as the end in place of ".temporary":
                 String captureFileName = newestIncompleteFile.getName().replaceAll(
-                        "\\" + WORKING_EXTENSION + "$", " Incomplete.sidekick");
+                        "\\" + WORKING_EXTENSION + "$", " • Incomplete.sidekick");
+
+                // At this point, the Driver Station likely hasn't told the Control Hub the current
+                // time and date so this will be created with a 1970 timestamp. SampleWorker
+                // will update the timestamp once a current time and date are received from the
+                // Drive Station.
                 saveOnlySystemLogcat(captureFileName);
             }
 
