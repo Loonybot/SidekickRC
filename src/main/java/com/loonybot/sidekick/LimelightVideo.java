@@ -192,7 +192,7 @@ class LimelightVideo {
                 } catch (IOException e) {
                     if (!stopRequested) {
                         hasError = true;
-                        Sidekick.logE("Limelight video capture I/O error: %s", e.getMessage());
+                        Sidekick.logE(e, "Limelight video capture I/O error");
                     }
                     disconnect(connection);
                     connection = null;
@@ -206,37 +206,43 @@ class LimelightVideo {
             if (connection != null)
                 disconnect(connection);
 
-            // Append the index table:
-            long indexOffset = channel.position();
-            ByteBuffer indexBuf = ByteBuffer.allocate(index.size() * INDEX_ENTRY_SIZE);
-            for (long[] entry : index) {
-                indexBuf.putInt((int) entry[0]); // rel_time_ms
-                indexBuf.putLong(entry[1]);      // file_offset
+            // Protect finalization from interruption to ensure the index and header are written.
+            boolean wasInterrupted = Thread.interrupted(); // Clear the interrupt flag
+            try {
+                // Append the index table:
+                long indexOffset = channel.position();
+                ByteBuffer indexBuf = ByteBuffer.allocate(index.size() * INDEX_ENTRY_SIZE);
+                for (long[] entry : index) {
+                    indexBuf.putInt((int) entry[0]); // rel_time_ms
+                    indexBuf.putLong(entry[1]);      // file_offset
+                }
+                indexBuf.flip();
+                channel.write(indexBuf);
+
+                // Overwrite the placeholder header with real values:
+                ByteBuffer finalHeader = ByteBuffer.allocate(HEADER_SIZE);
+                finalHeader.putInt(LVC_MAGIC);
+                finalHeader.putInt(LVC_VERSION);
+                finalHeader.putInt(index.size());
+                finalHeader.putInt(0); // reserved
+                finalHeader.putLong(captureStartNanoTime);
+                finalHeader.putLong(indexOffset);
+                finalHeader.flip();
+                channel.write(finalHeader, 0); // Positional write; does not advance channel position
+
+                // Sync and close:
+                file.getFD().sync();
+                channel.close();
+                file.close();
+            } finally {
+                if (wasInterrupted) Thread.currentThread().interrupt(); // Restore the interrupt flag
             }
-            indexBuf.flip();
-            channel.write(indexBuf);
-
-            // Overwrite the placeholder header with real values:
-            ByteBuffer finalHeader = ByteBuffer.allocate(HEADER_SIZE);
-            finalHeader.putInt(LVC_MAGIC);
-            finalHeader.putInt(LVC_VERSION);
-            finalHeader.putInt(index.size());
-            finalHeader.putInt(0); // reserved
-            finalHeader.putLong(captureStartNanoTime);
-            finalHeader.putLong(indexOffset);
-            finalHeader.flip();
-            channel.write(finalHeader, 0); // Positional write; does not advance channel position
-
-            // Sync and close:
-            file.getFD().sync();
-            channel.close();
-            file.close();
 
             Sidekick.logI("+++ Limelight video capture: %d frames saved to %s", index.size(), filename);
 
         } catch (IOException e) {
             hasError = true;
-            Sidekick.logE("+++ Limelight video capture failed: %s", e.getMessage());
+            Sidekick.logE(e, "Limelight video capture failed");
             if (channel != null) { try { channel.close(); } catch (IOException ignored) {} }
             if (file != null) { try { file.close(); } catch (IOException ignored) {} }
         } finally {

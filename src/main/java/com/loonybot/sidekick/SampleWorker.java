@@ -5,12 +5,14 @@ package com.loonybot.sidekick;
 
 import android.util.Log;
 
+import com.qualcomm.ftccommon.FtcEventLoop;
 import com.qualcomm.hardware.lynx.LynxModule;
 import com.qualcomm.robotcore.eventloop.EventLoopManager;
-import com.qualcomm.robotcore.eventloop.opmode.OpMode;
+import com.qualcomm.robotcore.eventloop.opmode.OpModeManagerImpl;
 import com.qualcomm.robotcore.hardware.Gamepad;
 import com.qualcomm.robotcore.hardware.HardwareMap;
 import com.qualcomm.robotcore.hardware.VoltageSensor;
+import com.qualcomm.robotcore.robocol.Heartbeat;
 import com.qualcomm.robotcore.util.RobotLog;
 
 import java.lang.reflect.Field;
@@ -26,7 +28,7 @@ import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.locks.LockSupport;
 
-/// This class manages a worker thread that samples and records gamepad input. The thread is
+/// This class manages a worker thread that samples and records event loop data. The thread is
 /// long-lived and is notified whenever a new op mode starts.
 ///
 /// Gamepad input is an essential part of a capture for doing postmortem analysis. I
@@ -41,25 +43,35 @@ import java.util.concurrent.locks.LockSupport;
 ///   actually accessed the new data. It's too misleading to show new input coming in possibly
 ///   several control loops after it actually did.
 ///
-/// If someone were to modify the SDK to support this scenario better, one approach would be
-/// just two lines of code: add a public 'long' field to Gamepad that is the most recent copy()
-/// time, and update it with nanoTime() on every copy() call. That would let Sidekick change to
-/// a much slower sampling rate while precisely attributing gamepad input time.
+/// The Driver Station hearbeat is similarly essential for being able to diagnose communication
+/// issues.
+///
+/// If someone were to modify the SDK to support this scenario better, the simplest and most
+/// robust support might be to change EventLoopManager.heartbeatEvent() and
+/// EventLoopManager.gamepadEvent() return CallbackResult.HANDLED_CONTINUE instead of HANDLED.
+/// That would allow Sidekick to hook the same events directly and completely eliminate this
+/// thread.
 class GamepadWorker {
-    volatile OpMode opMode; // Currently running op mode; guaranteed non-null when the loop runs
     volatile Capture capture; // Current capture; guaranteed non-null when the loop runs
+    volatile EventLoopManager eventLoopManager; // Event loop manager
     Thread thread; // Our worker thread
-    long timestamp1; // Timestamp of the most recent gamepad1 object
-    long timestamp2; // Timestamp of the most recent gamepad2 object
 
     /// Register a new op mode. On the first invocation, start the worker thread.
-    void initializeNewOpMode(OpMode opMode, Capture capture) {
+    void initializeNewOpMode(FtcEventLoop ftcEventLoop, Capture capture) {
         if (capture != null) {
-            this.opMode = opMode;
             this.capture = capture; // Always keep this non-null so we can avoid locks
 
+            // Update the eventLoopManager reference:
+            OpModeManagerImpl opModeManager = ftcEventLoop.getOpModeManager();
+            eventLoopManager = Sidekick.getInstanceField(
+                    opModeManager, "eventLoopManager", EventLoopManager.class);
+            if (eventLoopManager == null) {
+                Sidekick.logE("Couldn't get eventLoopManager");
+            }
+
+            // Start the listener thread if it hasn't already been started:
             if (thread == null) {
-                thread = new Thread(this::loop);
+                thread = new Thread(this::listener);
                 thread.setPriority(6); // Normal + 1
                 thread.start();
             }
@@ -67,26 +79,34 @@ class GamepadWorker {
     }
 
     /// Endless loop run by the dedicated gamepad worker thread.
-    void loop() {
+    void listener() {
+        // Register our thread:
         Thread.currentThread().setName(Sidekick.GAMEPAD_WORKER_THREAD_NAME);
         Sidekick.instance.beginThread(Sidekick.GAMEPAD_WORKER_THREAD_NAME);
+
+        long latestTimestamp1 = 0; // Timestamp of the most recent gamepad1 object
+        long latestTimestamp2 = 0; // Timestamp of the most recent gamepad2 object
+        Heartbeat latestHeartbeat = null; // Latest heartbeat object
 
         while (!Thread.interrupted()) {
             LockSupport.parkNanos(5_000_000); // Sleep for at least 5 ms
 
-            // Note that we don't take the overhead of thread synchronization when accessing
-            // 'opMode' or 'capture'. As a result, they may be inconsistent between themselves
-            // or stale - both of which are fine. Java guarantees that they at least always
-            // reference valid objects.
-            Gamepad gamepad1 = opMode.gamepad1;
-            if ((gamepad1 != null) && (gamepad1.timestamp != timestamp1)) {
-                timestamp1 = gamepad1.timestamp;
-                capture.recordGamepad(gamepad1.toByteArray());
-            }
-            Gamepad gamepad2 = opMode.gamepad2;
-            if ((gamepad2 != null) && (gamepad2.timestamp != timestamp2)) {
-                timestamp2 = gamepad2.timestamp;
-                capture.recordGamepad(gamepad2.toByteArray());
+            if (eventLoopManager != null) {
+                Gamepad gamepad1 = eventLoopManager.getLatestGamepad1Data();
+                if ((gamepad1 != null) && (gamepad1.timestamp != latestTimestamp1)) {
+                    latestTimestamp1 = gamepad1.timestamp;
+                    capture.recordGamepad(gamepad1.toByteArray());
+                }
+                Gamepad gamepad2 = eventLoopManager.getLatestGamepad2Data();
+                if ((gamepad2 != null) && (gamepad2.timestamp != latestTimestamp2)) {
+                    latestTimestamp2 = gamepad2.timestamp;
+                    capture.recordGamepad(gamepad2.toByteArray());
+                }
+                Heartbeat heartbeat = eventLoopManager.getHeartbeat();
+                if (heartbeat != latestHeartbeat) {
+                    latestHeartbeat = heartbeat;
+                    capture.recordHeartbeat(heartbeat.t0, heartbeat.t2);
+                }
             }
         }
     }

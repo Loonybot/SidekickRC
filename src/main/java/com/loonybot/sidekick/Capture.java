@@ -288,6 +288,7 @@ class RecordId {
     static final int END_NO_MOVEMENT                       = 46;
     static final int ROBOT_POSE                            = 47;
     static final int CAMERA_INFORMATION                    = 48;
+    static final int HEARTBEAT                             = 49;
 
     // Meta data:
     static final int FIRST_DYNAMIC = 100; // First dynamic record ID
@@ -2301,7 +2302,8 @@ class Capture {
             byte legacyType = inBuffer.get(); // LegacyType
 
             if ((gamepadUser < 1) || (gamepadUser > 2)) {
-                minorError("Bad encoded Gamepad user");
+                // This case regularly happens when the op mode is shutting down, presumably from a
+                // synthetic gamepad message. We don't bother to record it as a warning.
                 return; // ====>
             }
 
@@ -2330,6 +2332,17 @@ class Capture {
                 chunk.putShort((short) buttons);
             }
             assertChunk();
+        }
+    }
+
+    /// Record the occurrence of a Driver Station heartbeat. t0 is the Driver Station's
+    /// time and t2 is the Robot Controller's time, both in milliseconds.
+    void recordHeartbeat(long t0, long t2) {
+        synchronized (sidekickLock) {
+            if (beginRecord(RecordId.HEARTBEAT, 2)) {
+                chunk.putShort((short) (t2 - t0)); // Track the variability
+                assertChunk();
+            }
         }
     }
 

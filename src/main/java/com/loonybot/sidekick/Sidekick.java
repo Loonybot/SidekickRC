@@ -164,6 +164,9 @@ public class Sidekick implements OpModeManagerNotifier.Notifications {
     static void logE(String format, Object... args) { // Error
         Log.e(TAG, safeFormat(format, args));
     }
+    static void logE(Throwable t, String format, Object... args) {
+        Log.e(TAG, safeFormat(format, args), t);
+    }
     static void logW(String format, Object... args) { // Warning
         Log.w(TAG, safeFormat(format, args));
     }
@@ -767,7 +770,7 @@ public class Sidekick implements OpModeManagerNotifier.Notifications {
 
         // Now that we're no longer holding the Sidekick lock, notify the worker threads:
         sampleWorker.initializeNewOpMode(originalHardwareMap, capture);
-        gamepadWorker.initializeNewOpMode(opMode, capture);
+        gamepadWorker.initializeNewOpMode(eventLoop, capture);
     }
 
     /// Callback courtesy of [OpModeManagerNotifier.Notifications]: the user has just pressed
