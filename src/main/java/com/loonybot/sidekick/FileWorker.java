@@ -77,19 +77,21 @@ class FileWorker {
         Class<? extends OpMode> opModeClass;
         boolean majorError;
         String fileNameBase;
+        int startCount;
         long startUnixTime;
         long startNanoTime;
         long endNanoTime;
         CountDownLatch limelightDoneLatch;
         CountDownLatch fileDoneLatch;
         public CloseMessage(Section[] sections, Class<? extends OpMode> opModeClass, boolean majorError,
-                            String fileNameBase, long startUnixTime, long startNanoTime,
+                            String fileNameBase, int startCount, long startUnixTime, long startNanoTime,
                             long endNanoTime, CountDownLatch limelightDoneLatch,
                             CountDownLatch fileDoneLatch) {
             this.sections = sections;
             this.opModeClass = opModeClass;
             this.majorError = majorError;
             this.fileNameBase = fileNameBase;
+            this.startCount = startCount;
             this.startUnixTime = startUnixTime;
             this.startNanoTime = startNanoTime;
             this.endNanoTime = endNanoTime;
@@ -119,7 +121,6 @@ class FileWorker {
     FileChannel channel; // Output channel (note that AsynchronousFileChannel is not a win)
     File file; // Output file
     volatile boolean running = true; // True if the worker thread is running
-    int captureCount; // Count of completed captures since boot
     String previousFilename = ""; // File name of the preceding capture, if any
     double previousStartSeconds; // Previous start time, in seconds
     boolean previousWasAuto; // True if previous capture (if any) was an Auto
@@ -241,7 +242,7 @@ class FileWorker {
         // considering that we cap capture lengths to 121 seconds.
         boolean isTeleOp = message.opModeClass.isAnnotationPresent(TeleOp.class);
         String matchNameSuffix = "";
-        if ((isTeleOp) && (captureCount == 1) && (previousWasAuto)) {
+        if ((isTeleOp) && (message.startCount == 2) && (previousWasAuto)) {
             double secondsBetweenStarts = startSeconds - previousStartSeconds;
             if (Math.abs(secondsBetweenStarts - 38) < MATCH_TIME_EPSILON) {
                 // Yes, this capture is for a match TeleOp and the preceding capture was
@@ -290,7 +291,6 @@ class FileWorker {
         // Signal that the file is completely written:
         message.fileDoneLatch.countDown();
 
-        captureCount++;
         if (!fileError) {
             // We successfully saved the capture!
             previousWasAuto = !isTeleOp;

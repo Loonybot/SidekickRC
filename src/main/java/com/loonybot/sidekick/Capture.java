@@ -62,6 +62,7 @@ import com.qualcomm.robotcore.hardware.configuration.annotations.AnalogSensorTyp
 import com.qualcomm.robotcore.hardware.configuration.annotations.DigitalIoDeviceType;
 import com.qualcomm.robotcore.hardware.configuration.annotations.I2cDeviceType;
 import com.qualcomm.robotcore.hardware.configuration.annotations.ServoType;
+import com.qualcomm.robotcore.robocol.RobocolParsable;
 import com.qualcomm.robotcore.util.SerialNumber;
 import com.qualcomm.robotcore.util.ThreadPool;
 
@@ -821,6 +822,7 @@ class Capture {
     SkHardwareMap hardwareMap; // Sidekick's enhanced hardware map
     ByteBuffer chunk; // Current chunk given by Persistence for writing data to
     int chunkRemaining; // Amount of bytes remaining in the current chunk
+    int startCount; // Count of captures started (not just initialized) since boot
     Date initDate; // Date and time at which the OpMode was initialized
     long initNanoTime; // Capture init time, in nanoseconds
     long initUnixTime; // Unix time when Init was pressed, in milliseconds
@@ -1189,6 +1191,7 @@ class Capture {
 
     /// Remember the time of the 'Start' button. We get notified by the event loop listener.
     void markStartTime() {
+        startCount++;
         startNanoTime = nanoTime();
         startUnixTime = System.currentTimeMillis();
         Sidekick.logI(LOGCAT_OP_MODE_START); /// This message syncs [#startNanoTime] with Unix time
@@ -2225,8 +2228,8 @@ class Capture {
             CountDownLatch limelightDoneLatch = limelightCapture != null ? limelightCapture.doneLatch : null;
             sidekick.fileWorker.submit(new FileWorker.WriteMessage(chunk));
             sidekick.fileWorker.submit(new FileWorker.CloseMessage(sections,
-                    opMode.getClass(), majorError, fileNameBase, startUnixTime, startNanoTime,
-                    endNanoTime, limelightDoneLatch, fileDoneLatch));
+                    opMode.getClass(), majorError, fileNameBase, startCount, startUnixTime,
+                    startNanoTime, endNanoTime, limelightDoneLatch, fileDoneLatch));
 
             // Disable any further recording on this capture context:
             currentThreadId = 0; /// Set to zero to force [#threadSwitchAndBookkeeping] calls
@@ -2272,7 +2275,7 @@ class Capture {
                 return; // ====>
 
             // Decode:
-            final int headerOffset = 5;
+            final int headerOffset = RobocolParsable.HEADER_LENGTH;
             ByteBuffer inBuffer = ByteBuffer.wrap(input, headerOffset, input.length - headerOffset);
             byte version = inBuffer.get();
             if (version < 3) {
@@ -3353,17 +3356,11 @@ class Capture {
         /// [HardwareMap#get] and all variants returns a wrapped Sidekick instrumented proxy.
         @Override public <T> T get(Class<? extends T> classOrInterface, String deviceName) {
             long nanoStartTime = nanoTime();
+            isRecursive = true; // The implementation of get() calls tryGet() - don't record twice
             T device = super.get(classOrInterface, deviceName); // Result is guaranteed non-null
+            isRecursive = false; // Not thread safe but good enough
             device = wrapDevice(device, deviceName, classOrInterface);
             recordHardwareMapGet("get", nanoStartTime, classOrInterface, deviceName);
-            return device;
-        }
-
-        @Override public HardwareDevice get(String deviceName) {
-            long nanoStartTime = nanoTime();
-            HardwareDevice device = super.get(deviceName); // Result is guaranteed non-null
-            device = wrapDevice(device, deviceName, HardwareDevice.class);
-            recordHardwareMapGet("get", nanoStartTime, device.getClass(), deviceName);
             return device;
         }
 
@@ -3381,11 +3378,17 @@ class Capture {
             return device;
         }
 
+        @Override public HardwareDevice get(String deviceName) {
+            long nanoStartTime = nanoTime();
+            HardwareDevice device = super.get(deviceName); // Result is guaranteed non-null
+            device = wrapDevice(device, deviceName, HardwareDevice.class);
+            recordHardwareMapGet("get", nanoStartTime, device.getClass(), deviceName);
+            return device;
+        }
+
         @Override public @Nullable <T> T get(Class<? extends T> classOrInterface, SerialNumber serialNumber) {
             long nanoStartTime = nanoTime();
-            isRecursive = true; // Not thread safe but good enough
             T device = super.get(classOrInterface, serialNumber);
-            isRecursive = false;
             if (device == null) {
                 return null;
             }
